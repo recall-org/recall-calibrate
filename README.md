@@ -62,4 +62,28 @@ Write `apply` to `setting.key` in `setting.file`. If `setting.locked_by` is set,
 
 Thanks to [yetone/magpie](https://github.com/yetone/magpie). The `compact` command started from its compaction tuning.
 `src/compact.rs` and the `to_call` function in `src/report.rs` are a port of `internal/tune` from magpie, MIT License, Copyright (c) 2026 yetone.
-`THIRD_PARTY_NOTICES` has the full notice. It covers only that code. The rest of this extension is under the MIT License of Recall.
+`THIRD_PARTY_NOTICES` has the full notice. It covers only that code. The rest of this extension is under the MIT License in LICENSE.
+
+## Build and release
+
+Build and run this repository as a standalone crate:
+
+```sh
+cargo build --locked --release
+cargo run --locked -- --help
+cargo run --locked -- --recall-extension-manifest
+cargo test --locked
+```
+
+Install the extension through the Recall extension catalog with `recall ext install calibrate`.
+For local development, run `target/release/recall-calibrate compact --format json` with Recall on PATH.
+The extension reads Recall through its CLI and does not write to the Recall index.
+
+Cargo.toml is the version source.
+Before the first standalone release, select a version above the latest catalog version, currently `0.2.0`.
+After release approval, push a `v<version>` tag at the commit that passed CI.
+The release workflow requires that commit to be on main and runs the CI gates again.
+The release workflow builds Linux, Intel macOS, Apple Silicon macOS, and Windows archives with checksums.
+For a retry, run the release workflow manually with the same tag.
+The workflow never replaces an existing asset.
+The catalog-sync.yml workflow in [recall-org/extensions](https://github.com/recall-org/extensions) imports the release into the extension catalog.
