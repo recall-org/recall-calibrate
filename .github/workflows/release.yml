@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.identity.outputs.sha }}
+      version: ${{ steps.identity.outputs.version }}
+      tag: ${{ steps.identity.outputs.tag }}
+    steps:
+      - name: Make sure that the release tag uses SemVer
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          assert re.fullmatch(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.[1-9][0-9]*)?', os.environ['RELEASE_TAG'])
+          PY
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Make sure that the release commit is on main
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo install cargo-audit --locked --version 0.22.2
+      - run: cargo audit --file Cargo.lock
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Make sure that the tag, package, and manifest agree
+        id: identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          cargo run --locked -- --recall-extension-manifest > manifest.json
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+          package = tomllib.loads(Path('Cargo.toml').read_text())['package']
+          tag = os.environ['RELEASE_TAG']
+          version = tag[1:]
+          assert package['name'] == 'recall-calibrate'
+          assert package['version'] == version
+          manifest = json.loads(Path('manifest.json').read_text())
+          assert manifest['name'] == 'calibrate'
+          assert manifest['version'] == version
+          assert type(manifest['protocol']) is int and manifest['protocol'] == 2
+          assert re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.[1-9][0-9]*)?', manifest['min_recall'])
+          sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f'sha={sha}\nversion={version}\ntag={tag}\n')
+          PY
+
+  build:
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: x86_64-apple-darwin
+            os: macos-15
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      VALIDATED_SHA: ${{ needs.verify.outputs.sha }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - name: Make sure that the build uses the validated commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$VALIDATED_SHA"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package the Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: tar -czf "recall-calibrate-v${VERSION}-${TARGET}.tar.gz" -C "target/${TARGET}/release" recall-calibrate -C "$GITHUB_WORKSPACE" LICENSE THIRD_PARTY_NOTICES
+      - name: Package the Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "target/$env:TARGET/release/recall-calibrate.exe", LICENSE, THIRD_PARTY_NOTICES -DestinationPath "recall-calibrate-v$env:VERSION-$env:TARGET.zip"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: recall-calibrate-${{ matrix.target }}
+          path: recall-calibrate-v${{ env.VERSION }}-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  release:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create checksums and publish the release
+        working-directory: artifacts
+        shell: bash
+        run: |
+          sha256sum recall-calibrate-* > checksums.txt
+          args=(--verify-tag --generate-notes)
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            args+=(--prerelease --latest=false)
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" recall-calibrate-* checksums.txt
+          else
+            gh release create "$RELEASE_TAG" "${args[@]}" recall-calibrate-* checksums.txt
+          fi
